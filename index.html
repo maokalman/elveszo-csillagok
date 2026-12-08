@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Elvesző csillagok – élő fényszennyezés</title>
+<meta name="claude:search" content="Full-screen procedural night sky over a city skyline that shows how light pollution hides stars. Pick a place, scrub time and cloud cover; a large counter shows how many stars are visible, and faint rings mark the lost ones. A shader preview of a vvvv gamma installation.">
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#e8e4da;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  .hud{position:fixed;left:max(16px,env(safe-area-inset-left));top:max(14px,env(safe-area-inset-top));right:16px;pointer-events:none}
+  .loc{font-size:12px;letter-spacing:.18em;text-transform:uppercase;opacity:.7}
+  .big{font-size:clamp(40px,11vw,88px);font-weight:200;line-height:1;margin-top:6px;font-variant-numeric:tabular-nums}
+  .big small{font-size:.28em;font-weight:400;opacity:.7;margin-left:.3em;letter-spacing:.02em}
+  .sub{font-size:13px;opacity:.8;margin-top:6px;line-height:1.5;max-width:440px}
+  .row{display:flex;gap:18px;margin-top:10px;font-size:12px;opacity:.75;flex-wrap:wrap}
+  .row b{display:block;font-size:17px;font-weight:500;opacity:1;font-variant-numeric:tabular-nums}
+  .panel{position:fixed;left:0;right:0;bottom:0;padding:12px 16px max(14px,env(safe-area-inset-bottom));background:linear-gradient(transparent,rgba(0,0,0,.75) 30%);display:flex;flex-direction:column;gap:8px}
+  .chips{display:flex;gap:6px;flex-wrap:wrap}
+  .chips button{background:rgba(255,255,255,.08);color:inherit;border:1px solid rgba(255,255,255,.18);border-radius:999px;padding:7px 12px;font-size:13px}
+  .chips button.on{background:#f2b35a;color:#111;border-color:#f2b35a}
+  label{font-size:12px;opacity:.8;display:flex;align-items:center;gap:10px}
+  input[type=range]{flex:1;accent-color:#f2b35a}
+  .status{font-size:11px;opacity:.55}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud">
+  <div class="loc" id="loc">Budapest</div>
+  <div class="big"><span id="stars">–</span><small>látható csillag</small></div>
+  <div class="sub" id="sub">A tiszta, sötét égen ~4300 lenne. A hiányzó csillagokat halvány körök jelölik.</div>
+  <div class="row">
+    <div>Égbolt<b id="sqm">–</b></div>
+    <div>Bortle<b id="bortle">–</b></div>
+    <div>Felhő<b id="cloud">–</b></div>
+    <div>Mesterséges fény<b id="art">–</b></div>
+  </div>
+</div>
+<div class="panel">
+  <div class="chips" id="chips"></div>
+  <label>Időeltolás <input id="offset" type="range" min="-12" max="12" step="0.25" value="0"><span id="offv">most</span></label>
+  <label>Felhő (kézi) <input id="cloudMan" type="range" min="-1" max="100" step="1" value="-1"><span id="cmv">élő</span></label>
+  <div class="status" id="status">Adat: Open-Meteo (CC BY 4.0) · modell-becslés</div>
+</div>
+
+<script id="fs" type="x-shader/x-fragment">
+precision highp float;
+uniform vec2  Resolution;
+uniform float Time;
+uniform float SkyMag;
+uniform float LimitMag;
+uniform float Cloud;
+uniform float Artificial;
+uniform float MoonAlt;
+uniform float MoonIllum;
+uniform float MoonWaxing;
+uniform float SunAlt;
+uniform float LedShare;
+uniform float Ghost;
+
+const float HORIZON = 0.2;
+
+float hash12(vec2 p){ vec3 p3=fract(vec3(p.xyx)*0.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+vec2 hash22(vec2 p){ vec3 p3=fract(vec3(p.xyx)*vec3(0.1031,0.1030,0.0973)); p3+=dot(p3,p3.yzx+33.33); return fract((p3.xx+p3.yz)*p3.zy); }
+float vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.0-2.0*f);
+  return mix(mix(hash12(i),hash12(i+vec2(1,0)),u.x), mix(hash12(i+vec2(0,1)),hash12(i+vec2(1,1)),u.x), u.y); }
+float fbm(vec2 p){ float a=0.5, s=0.0; for(int i=0;i<5;i++){ s+=a*vnoise(p); p=p*2.03+vec2(17.1,9.3); a*=0.5; } return s; }
+
+float skyline(float x){
+  float h = 0.0;
+  float b1 = floor(x*38.0);  h = max(h, 0.035 + 0.07*pow(hash12(vec2(b1,1.0)),2.0));
+  float b2 = floor(x*14.0+0.37); h = max(h, 0.02 + 0.11*pow(hash12(vec2(b2,7.0)),3.0));
+  float d = abs(fract(x*3.1+0.2)-0.5);
+  h = max(h, 0.15*smoothstep(0.03,0.0,d)*step(0.5,hash12(vec2(floor(x*3.1+0.2),3.0)))); // occasional spire
+  return HORIZON - 0.06 + h;
+}
+
+void main(){
+  vec2 uv = gl_FragCoord.xy / Resolution;
+  float aspect = Resolution.x / Resolution.y;
+  vec2 p = vec2(uv.x*aspect, uv.y);
+  float elev = clamp((uv.y-HORIZON)/(1.0-HORIZON),0.0,1.0);
+
+  vec3 sodium = vec3(1.0,0.52,0.16);
+  vec3 led    = vec3(0.78,0.84,1.0);
+  vec3 glowC  = mix(sodium, led, LedShare);
+  vec3 nightC = vec3(0.13,0.2,0.42);
+
+  float zen = 0.11*pow(10.0,-0.4*(SkyMag-16.0));
+  float dome = 1.0 + 4.5*Artificial*exp(-elev*4.0);
+  vec3 sky = mix(nightC, glowC, Artificial) * zen * dome;
+  if (SunAlt > -18.0){
+    float tw = smoothstep(-18.0, 0.0, SunAlt);
+    sky += vec3(0.25,0.45,0.9)*tw*tw*0.6*(0.6+0.6*(1.0-elev)) + vec3(1.0,0.5,0.25)*tw*tw*exp(-elev*6.0)*0.4;
+  }
+
+  // Milky Way
+  float mwVis = smoothstep(19.6, 21.6, SkyMag)*(1.0-Cloud);
+  vec2 q = p - vec2(0.45*aspect, 0.6);
+  float band = abs(dot(q, normalize(vec2(0.55,-1.0))));
+  float mw = exp(-band*band*45.0) * (0.45+0.9*fbm(p*5.0+vec2(3.0,1.0))) * smoothstep(0.0,0.25,elev);
+  float dust = smoothstep(0.5,0.75,fbm(p*9.0+vec2(11.0,2.0)));
+  sky += vec3(0.85,0.82,0.75)*mw*(1.0-0.75*dust)*0.045*mwVis;
+
+  // clouds
+  vec2 cp = vec2(p.x*1.4 + Time*0.012, p.y*2.6 + 0.3/(0.15+elev));
+  float n = fbm(cp*1.3);
+  float dens = smoothstep(1.0-Cloud-0.05, 1.0-Cloud+0.35, n) * smoothstep(0.0,0.08,elev);
+  dens = clamp(dens*min(Cloud*2.0,1.0),0.0,1.0);
+
+  // stars
+  float cells = 120.0;
+  vec2 g = p*cells;
+  vec2 id = floor(g);
+  vec2 f = fract(g);
+  vec3 starCol = vec3(0.0);
+  float r = hash12(id+0.5);
+  float mag = 7.6 + 2.0*log(max(r,1e-4))/log(10.0);
+  vec2 sp = 0.2 + 0.6*hash22(id);
+  float d = length(f-sp);
+  float lim = LimitMag - 1.6*exp(-elev*5.0);
+  float tint = hash12(id+3.7);
+  vec3 sc = mix(vec3(0.75,0.85,1.0), vec3(1.0,0.85,0.65), tint);
+  if (elev > 0.0){
+    if (mag < lim){
+      float I = pow(10.0,-0.4*(mag-lim)) - 1.0;
+      float tw = 0.75 + 0.25*sin(Time*(2.0+6.0*tint)+r*40.0)*(1.0+(1.0-elev));
+      float core = exp(-d*d*cells*cells*0.0009/ (0.6+0.25*log(1.0+I)));
+      starCol += sc * min(I,40.0) * core * tw * 0.09;
+      starCol += sc * exp(-d*14.0) * smoothstep(8.0,40.0,I) * 0.25;
+    } else if (mag < 6.5) {
+      float ring = smoothstep(0.035,0.0,abs(d-0.11)) * Ghost * 0.16 * smoothstep(0.05,0.3,elev);
+      starCol += vec3(0.45,0.6,1.0) * ring;
+    }
+  }
+  starCol *= (1.0-dens);
+
+  vec3 col = sky + starCol;
+
+  // Moon
+  if (MoonAlt > -3.0){
+    vec2 mc = vec2(0.76*aspect, HORIZON + 0.03 + clamp(MoonAlt,-3.0,70.0)/90.0*(1.0-HORIZON));
+    vec2 m = (p - mc)/0.04;
+    float md = length(m);
+    if (md < 1.0){
+      float side = MoonWaxing > 0.5 ? m.x : -m.x;
+      float term = (1.0-2.0*MoonIllum)*sqrt(max(1.0-m.y*m.y,0.0));
+      float lit = smoothstep(term-0.05, term+0.05, side);
+      float tex = 0.85+0.15*fbm(m*3.0+5.0);
+      col = mix(col, vec3(1.0,0.97,0.9)*tex*(0.02+1.6*lit), smoothstep(1.0,0.96,md)*(1.0-0.85*dens));
+    }
+    col += vec3(0.9,0.95,1.0)*MoonIllum*exp(-md*0.35)*0.08*(1.0-0.5*dens);
+  }
+
+  // clouds lit from below by the city, or dark silhouettes at dark sites
+  vec3 cloudCol = glowC*zen*(1.0+3.0*Artificial)*(0.55+0.9*(1.0-elev))*Artificial + nightC*zen*0.35*(1.0-Artificial);
+  cloudCol *= 0.75+0.5*fbm(cp*3.0);
+  col = mix(col, cloudCol, dens*0.92);
+
+  // city haze
+  col += glowC * Artificial * zen * 2.0 * exp(-max(uv.y-HORIZON+0.06,0.0)*14.0);
+
+  // skyline + windows
+  float h = skyline(uv.x);
+  if (uv.y < h){
+    vec3 bc = vec3(0.012,0.012,0.018) + glowC*Artificial*0.02*smoothstep(h-0.05,h,uv.y);
+    vec2 w = vec2(uv.x*260.0, uv.y*120.0);
+    vec2 wid = floor(w);
+    float on = step(HORIZON-0.055, uv.y) * step(0.62, hash12(wid)) * step(0.25,fract(w.x)) * step(fract(w.x),0.75) * step(0.3,fract(w.y)) * step(fract(w.y),0.8);
+    float flick = step(0.02, fract(hash12(wid+9.0)+Time*0.01*hash12(wid+2.0)));
+    bc += mix(vec3(1.0,0.75,0.4), vec3(0.8,0.88,1.0), hash12(wid+1.0)) * on * flick * (0.15+0.6*Artificial) * step(uv.y, h-0.008);
+    col = bc;
+  }
+
+  col = col/(1.0+col);
+  col = pow(col, vec3(1.0/2.2));
+  col += (hash12(gl_FragCoord.xy+fract(Time))-0.5)/255.0;
+  gl_FragColor = vec4(col,1.0);
+}
+</script>
+<script>
+// ---------- sky model (same as SkyModel.cs) ----------
+const D2R=Math.PI/180, NAT=21.9;
+const Lum=m=>Math.pow(10,-0.4*(m-NAT)), Mag=l=>NAT-2.5*Math.log10(Math.max(l,1e-9));
+const n360=x=>((x%360)+360)%360;
+const dJ2000=t=>t/86400000+2440587.5-2451545.0;
+function alt(ra,dec,d,lat,lon){const g=n360(280.46061837+360.98564736629*d);const ha=n360(g+lon-ra)*D2R;
+  return Math.asin(Math.sin(lat*D2R)*Math.sin(dec*D2R)+Math.cos(lat*D2R)*Math.cos(dec*D2R)*Math.cos(ha))/D2R;}
+function eq(l,b,d){const e=(23.439-3.6e-7*d)*D2R;l*=D2R;b*=D2R;
+  return [n360(Math.atan2(Math.sin(l)*Math.cos(e)-Math.tan(b)*Math.sin(e),Math.cos(l))/D2R), Math.asin(Math.sin(b)*Math.cos(e)+Math.cos(b)*Math.sin(e)*Math.sin(l))/D2R];}
+function sunLon(d){const g=n360(357.529+0.98560028*d)*D2R;return n360(280.459+0.98564736*d+1.915*Math.sin(g)+0.02*Math.sin(2*g));}
+function sunAlt(t,lat,lon){const d=dJ2000(t);const [ra,de]=eq(sunLon(d),0,d);return alt(ra,de,d,lat,lon);}
+function moon(t,lat,lon){const d=dJ2000(t);const L0=n360(218.316+13.176396*d),M=n360(134.963+13.064993*d)*D2R,F=n360(93.272+13.22935*d)*D2R;
+  const ml=n360(L0+6.289*Math.sin(M)), mb=5.128*Math.sin(F);const [ra,de]=eq(ml,mb,d);
+  const el=n360(ml-sunLon(d));return {alt:alt(ra,de,d,lat,lon), illum:(1-Math.cos(mb*D2R)*Math.cos(el*D2R))/2, waxing:el<180};}
+function compute(base,ct,cl,cm,aod,pm,sa,ma,mi){
+  let c=Math.min(Math.max((0.55*cl+0.3*cm+0.15*ct)/100,0),1); if(isNaN(c))c=0;
+  if(isNaN(aod)) aod=isNaN(pm)?0.15:pm/60;
+  let ln=1, la=Math.max(Lum(base)-1,0);
+  const urban=Math.min(Math.max(Math.log10(1+la),0),1);
+  la*=1+7*urban*Math.pow(c,1.2); la*=1+1.5*Math.max(aod-0.1,0); ln*=1-0.7*c;
+  let lm=0; if(ma>0) lm=Lum(18)*mi*mi*Math.pow(Math.sin(ma*D2R),0.6)*(1-0.6*c);
+  let lt=0; if(sa>-18) lt=Lum(NAT-(Math.min(sa,10)+18)*0.55);
+  const tot=ln+la+lm+lt; return {sqm:Mag(tot), art:la/tot, c};
+}
+function derived(sqm,c){const nelm=7.93-5*Math.log10(Math.pow(10,4.316-sqm/5)+1);
+  const stars=Math.max(0,Math.round(0.5*Math.pow(10,0.5*nelm+0.71)*0.85*(1-0.95*c)));
+  const b=sqm>21.99?1:sqm>21.89?2:sqm>21.69?3:sqm>20.49?4:sqm>19.5?5:sqm>18.94?6:sqm>18.38?7:sqm>17.8?8:9;
+  return {nelm,stars,b};}
+
+// ---------- places ----------
+const PLACES=[
+  {name:"Budapest",lat:47.4979,lon:19.0402,base:18.0,led:0.3},
+  {name:"Debrecen",lat:47.5316,lon:21.6273,base:19.3,led:0.3},
+  {name:"Zselici Csillagpark",lat:46.2306,lon:17.7686,base:21.5,led:0.3},
+  {name:"Hortobágy",lat:47.5833,lon:21.15,base:21.6,led:0.3},
+];
+let place=PLACES[0], wx={ct:NaN,cl:NaN,cm:NaN,aod:NaN,pm:NaN}, live=false;
+const chips=document.getElementById('chips');
+PLACES.forEach((pl,i)=>{const b=document.createElement('button');b.textContent=pl.name;if(i===0)b.className='on';
+  b.onclick=()=>{place=pl;[...chips.children].forEach(x=>x.className='');b.className='on';fetchWx();};chips.appendChild(b);});
+
+async function fetchWx(){
+  const st=document.getElementById('status');
+  try{
+    const w=await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${place.lat}&longitude=${place.lon}&current=cloud_cover,cloud_cover_low,cloud_cover_mid`)).json();
+    wx.ct=w.current.cloud_cover; wx.cl=w.current.cloud_cover_low; wx.cm=w.current.cloud_cover_mid;
+    try{const a=await (await fetch(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${place.lat}&longitude=${place.lon}&current=pm2_5,aerosol_optical_depth`)).json();
+      wx.pm=a.current.pm2_5; wx.aod=a.current.aerosol_optical_depth;}catch(e){}
+    live=true; st.textContent=`Élő adat: Open-Meteo (CC BY 4.0) · ${new Date().toLocaleTimeString('hu-HU',{hour:'2-digit',minute:'2-digit'})} · modell-becslés`;
+  }catch(e){ live=false; wx={ct:35,cl:25,cm:20,aod:0.15,pm:12};
+    st.textContent='Itt nincs élő adat (szimulált felhőzet) – az index.html böngészőben megnyitva élőben fut.'; }
+}
+fetchWx(); setInterval(fetchWx, 10*60*1000);
+
+// ---------- GL ----------
+const cv=document.getElementById('c'), gl=cv.getContext('webgl');
+const vs='attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw gl.getShaderInfoLog(o);return o;}
+const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,document.getElementById('fs').textContent));gl.linkProgram(pr);gl.useProgram(pr);
+const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const al=gl.getAttribLocation(pr,'a');gl.enableVertexAttribArray(al);gl.vertexAttribPointer(al,2,gl.FLOAT,false,0,0);
+const U={};['Resolution','Time','SkyMag','LimitMag','Cloud','Artificial','MoonAlt','MoonIllum','MoonWaxing','SunAlt','LedShare','Ghost'].forEach(k=>U[k]=gl.getUniformLocation(pr,k));
+function resize(){const dpr=Math.min(window.devicePixelRatio||1,2);cv.width=innerWidth*dpr;cv.height=innerHeight*dpr;gl.viewport(0,0,cv.width,cv.height);}
+addEventListener('resize',resize);resize();
+
+const off=document.getElementById('offset'), cm=document.getElementById('cloudMan');
+let s=null; const t0=performance.now(); let last=t0;
+function frame(now){
+  const dt=Math.min((now-last)/1000,0.1); last=now;
+  const oh=+off.value; document.getElementById('offv').textContent=oh===0?'most':(oh>0?'+':'')+oh+' óra';
+  const man=+cm.value; document.getElementById('cmv').textContent=man<0?'élő':man+'%';
+  const t=Date.now()+oh*3600000;
+  const sa=sunAlt(t,place.lat,place.lon), mo=moon(t,place.lat,place.lon);
+  const W=man<0?wx:{ct:man,cl:man,cm:man*0.6,aod:wx.aod,pm:wx.pm};
+  const r=compute(place.base,W.ct,W.cl,W.cm,W.aod,W.pm,sa,mo.alt,mo.illum);
+  const tgt={sqm:r.sqm,art:r.art,c:r.c,ma:mo.alt,sa,led:place.led};
+  if(!s) s={...tgt}; const k=1-Math.exp(-dt/1.2); for(const key in tgt) s[key]+= (tgt[key]-s[key])*k;
+  const dv=derived(s.sqm,s.c);
+  gl.uniform2f(U.Resolution,cv.width,cv.height); gl.uniform1f(U.Time,(now-t0)/1000);
+  gl.uniform1f(U.SkyMag,s.sqm); gl.uniform1f(U.LimitMag,dv.nelm); gl.uniform1f(U.Cloud,s.c); gl.uniform1f(U.Artificial,s.art);
+  gl.uniform1f(U.MoonAlt,s.ma); gl.uniform1f(U.MoonIllum,mo.illum); gl.uniform1f(U.MoonWaxing,mo.waxing?1:0);
+  gl.uniform1f(U.SunAlt,s.sa); gl.uniform1f(U.LedShare,s.led); gl.uniform1f(U.Ghost,1);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  document.getElementById('loc').textContent=place.name+(sa>-6?' · nappal/szürkület':'');
+  document.getElementById('stars').textContent=dv.stars.toLocaleString('hu-HU');
+  document.getElementById('sqm').textContent=s.sqm.toFixed(2)+' mag';
+  document.getElementById('bortle').textContent=dv.b;
+  document.getElementById('cloud').textContent=Math.round(s.c*100)+'%';
+  document.getElementById('art').textContent=Math.round(s.art*100)+'%';
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
