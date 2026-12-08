@@ -22,11 +22,21 @@
   label{font-size:12px;opacity:.8;display:flex;align-items:center;gap:10px}
   input[type=range]{flex:1;accent-color:#f2b35a}
   .status{font-size:11px;opacity:.55}
+  .tools{display:flex;gap:6px;flex-wrap:wrap}
+  .tools button{background:transparent;color:inherit;border:1px solid rgba(242,179,90,.6);border-radius:999px;padding:7px 12px;font-size:13px}
+  .tools button.on{background:rgba(242,179,90,.22)}
+  .pane{position:fixed;pointer-events:none;padding:12px 14px;box-sizing:border-box}
+  .pane .loc{font-size:11px}
+  .pane .big{font-size:clamp(30px,8vw,60px)}
+  .pane .row{gap:14px;margin-top:6px}
+  .pane .row b{font-size:14px}
+  .divider{position:fixed;background:rgba(255,255,255,.35);pointer-events:none;display:none}
+  .hidden{display:none!important}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div class="hud">
+<div class="hud" id="single">
   <div class="loc" id="loc">Budapest</div>
   <div class="big"><span id="stars">–</span><small>látható csillag</small></div>
   <div class="sub" id="sub">A tiszta, sötét égen ~4300 lenne. A hiányzó csillagokat halvány körök jelölik.</div>
@@ -37,8 +47,12 @@
     <div>Mesterséges fény<b id="art">–</b></div>
   </div>
 </div>
+<div class="pane hidden" id="paneA"></div>
+<div class="pane hidden" id="paneB"></div>
+<div class="divider" id="divider"></div>
 <div class="panel">
   <div class="chips" id="chips"></div>
+  <div class="tools"><button id="geoBtn">Saját helyem</button><button id="cmpBtn">Összehasonlítás a Zseliccel</button></div>
   <label>Időeltolás <input id="offset" type="range" min="-12" max="12" step="0.25" value="0"><span id="offv">most</span></label>
   <label>Felhő (kézi) <input id="cloudMan" type="range" min="-1" max="100" step="1" value="-1"><span id="cmv">élő</span></label>
   <div class="status" id="status">Adat: Open-Meteo (CC BY 4.0) · modell-becslés</div>
@@ -47,6 +61,7 @@
 <script id="fs" type="x-shader/x-fragment">
 precision highp float;
 uniform vec2  Resolution;
+uniform vec2  Origin;
 uniform float Time;
 uniform float SkyMag;
 uniform float LimitMag;
@@ -77,7 +92,7 @@ float skyline(float x){
 }
 
 void main(){
-  vec2 uv = gl_FragCoord.xy / Resolution;
+  vec2 uv = (gl_FragCoord.xy - Origin) / Resolution;
   float aspect = Resolution.x / Resolution.y;
   vec2 p = vec2(uv.x*aspect, uv.y);
   float elev = clamp((uv.y-HORIZON)/(1.0-HORIZON),0.0,1.0);
@@ -164,7 +179,7 @@ void main(){
   // skyline + windows
   float h = skyline(uv.x);
   if (uv.y < h){
-    vec3 bc = vec3(0.012,0.012,0.018) + glowC*Artificial*0.02*smoothstep(h-0.05,h,uv.y);
+    vec3 bc = vec3(0.0012,0.0012,0.002) + glowC*Artificial*0.02*smoothstep(h-0.05,h,uv.y);
     vec2 w = vec2(uv.x*260.0, uv.y*120.0);
     vec2 wid = floor(w);
     float on = step(HORIZON-0.055, uv.y) * step(0.62, hash12(wid)) * step(0.25,fract(w.x)) * step(fract(w.x),0.75) * step(0.3,fract(w.y)) * step(fract(w.y),0.8);
@@ -211,66 +226,158 @@ function derived(sqm,c){const nelm=7.93-5*Math.log10(Math.pow(10,4.316-sqm/5)+1)
 
 // ---------- places ----------
 const PLACES=[
-  {name:"Budapest",lat:47.4979,lon:19.0402,base:18.0,led:0.3},
-  {name:"Debrecen",lat:47.5316,lon:21.6273,base:19.3,led:0.3},
-  {name:"Zselici Csillagpark",lat:46.2306,lon:17.7686,base:21.5,led:0.3},
-  {name:"Hortobágy",lat:47.5833,lon:21.15,base:21.6,led:0.3},
+  {id:"bp",name:"Budapest",lat:47.4979,lon:19.0402,base:18.0,led:0.3},
+  {id:"db",name:"Debrecen",lat:47.5316,lon:21.6273,base:19.3,led:0.3},
+  {id:"zs",name:"Zselici Csillagpark",lat:46.2306,lon:17.7686,base:21.5,led:0.3},
+  {id:"hb",name:"Hortobágy",lat:47.5833,lon:21.15,base:21.6,led:0.3},
 ];
-let place=PLACES[0], wx={ct:NaN,cl:NaN,cm:NaN,aod:NaN,pm:NaN}, live=false;
-const chips=document.getElementById('chips');
-PLACES.forEach((pl,i)=>{const b=document.createElement('button');b.textContent=pl.name;if(i===0)b.className='on';
-  b.onclick=()=>{place=pl;[...chips.children].forEach(x=>x.className='');b.className='on';fetchWx();};chips.appendChild(b);});
-
-async function fetchWx(){
-  const st=document.getElementById('status');
-  try{
-    const w=await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${place.lat}&longitude=${place.lon}&current=cloud_cover,cloud_cover_low,cloud_cover_mid`)).json();
-    wx.ct=w.current.cloud_cover; wx.cl=w.current.cloud_cover_low; wx.cm=w.current.cloud_cover_mid;
-    try{const a=await (await fetch(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${place.lat}&longitude=${place.lon}&current=pm2_5,aerosol_optical_depth`)).json();
-      wx.pm=a.current.pm2_5; wx.aod=a.current.aerosol_optical_depth;}catch(e){}
-    live=true; st.textContent=`Élő adat: Open-Meteo (CC BY 4.0) · ${new Date().toLocaleTimeString('hu-HU',{hour:'2-digit',minute:'2-digit'})} · modell-becslés`;
-  }catch(e){ live=false; wx={ct:35,cl:25,cm:20,aod:0.15,pm:12};
-    st.textContent='Itt nincs élő adat (szimulált felhőzet) – az index.html böngészőben megnyitva élőben fut.'; }
+// Cities for the clear-sky baseline estimate (Walker's law). Population is approximate.
+const CITIES=[["Budapest",47.4979,19.0402,1700000],["Debrecen",47.5316,21.6273,200000],["Szeged",46.253,20.1414,160000],["Miskolc",48.1035,20.7784,150000],["Pécs",46.0727,18.2323,140000],["Győr",47.6875,17.6504,130000],["Nyíregyháza",47.9554,21.7167,115000],["Kecskemét",46.8964,19.6897,110000],["Székesfehérvár",47.186,18.4221,95000],["Szombathely",47.2307,16.6218,78000],["Szolnok",47.1621,20.1825,70000],["Érd",47.3919,18.904,68000],["Tatabánya",47.5692,18.4048,65000],["Sopron",47.6817,16.5845,62000],["Kaposvár",46.3594,17.7968,60000],["Békéscsaba",46.6736,21.0877,58000],["Veszprém",47.0933,17.9115,57000],["Zalaegerszeg",46.8417,16.8416,56000],["Eger",47.9025,20.3772,52000],["Nagykanizsa",46.4535,16.9897,46000],["Dunaújváros",46.9619,18.9355,43000],["Hódmezővásárhely",46.4181,20.33,43000],["Cegléd",47.172,19.799,35000],["Baja",46.18,18.955,35000],["Salgótarján",48.098,19.803,34000],["Gödöllő",47.596,19.355,34000],["Vác",47.776,19.131,33000],["Mosonmagyaróvár",47.868,17.269,33000],["Szekszárd",46.35,18.705,32000],["Ózd",48.219,20.29,32000],["Esztergom",47.785,18.74,28000],["Siófok",46.904,18.048,25000],["Bécs",48.2082,16.3738,2000000],["Pozsony",48.1486,17.1077,475000],["Kassa",48.7164,21.2611,230000],["Nagyvárad",47.0465,21.9189,200000],["Kolozsvár",46.7712,23.6236,330000],["Temesvár",45.7489,21.2087,320000],["Arad",46.1866,21.3123,160000],["Szatmárnémeti",47.79,22.885,100000],["Újvidék",45.2671,19.8335,340000],["Szabadka",46.1,19.665,100000],["Belgrád",44.7866,20.4489,1400000],["Zágráb",45.815,15.9819,800000],["Eszék",45.555,18.6955,100000],["Graz",47.0707,15.4395,300000],["Maribor",46.5547,15.6459,110000],["Ungvár",48.6208,22.2879,115000],["Nyitra",48.3069,18.0864,77000],["Besztercebánya",48.736,19.146,76000]];
+function km(a,b,c,d){const R=6371,x=(d-b)*D2R*Math.cos((a+c)/2*D2R),y=(c-a)*D2R;return R*Math.hypot(x,y);}
+function estimateBase(lat,lon){
+  let la=0.08, near=null, nd=1e9;
+  for(const [n,clat,clon,p] of CITIES){const d=km(lat,lon,clat,clon); if(d<nd){nd=d;near=n;}
+    if(d<300) la+=0.0019*p*Math.pow(Math.max(d,6*Math.pow(p/1.7e6,0.2)),-2.5);}
+  return {base:Mag(1+la), near, nd, covered:nd<150};
 }
-fetchWx(); setInterval(fetchWx, 10*60*1000);
+
+const mk=pl=>({pl,wx:{ct:NaN,cl:NaN,cm:NaN,aod:NaN,pm:NaN},live:false,s:null,lastFetch:0});
+let A=mk(PLACES[0]), B=mk(PLACES[2]), compare=false, ownPlace=null;
+const chips=document.getElementById('chips'), statusEl=document.getElementById('status');
+
+function renderChips(){
+  chips.innerHTML='';
+  const list=ownPlace?[ownPlace,...PLACES]:PLACES;
+  list.forEach(pl=>{const b=document.createElement('button');b.textContent=pl.name;if(pl.id===A.pl.id)b.className='on';
+    b.onclick=()=>{selectPlace(pl);};chips.appendChild(b);});
+}
+function selectPlace(pl){
+  A=mk(pl); B=mk(pl.id==='zs'?PLACES[0]:PLACES[2]);
+  renderChips(); fetchWx(A); if(compare) fetchWx(B);
+  document.getElementById('cmpBtn').textContent= pl.id==='zs'?'Összehasonlítás Budapesttel':'Összehasonlítás a Zseliccel';
+}
+
+async function fetchWx(st){
+  const {lat,lon}=st.pl; st.lastFetch=Date.now();
+  try{
+    const w=await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(2)}&longitude=${lon.toFixed(2)}&current=cloud_cover,cloud_cover_low,cloud_cover_mid`)).json();
+    st.wx.ct=w.current.cloud_cover; st.wx.cl=w.current.cloud_cover_low; st.wx.cm=w.current.cloud_cover_mid;
+    try{const a=await (await fetch(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat.toFixed(2)}&longitude=${lon.toFixed(2)}&current=pm2_5,aerosol_optical_depth`)).json();
+      st.wx.pm=a.current.pm2_5; st.wx.aod=a.current.aerosol_optical_depth;}catch(e){}
+    st.live=true;
+  }catch(e){ st.live=false; st.wx={ct:35,cl:25,cm:20,aod:0.15,pm:12}; }
+  updateStatus();
+}
+function updateStatus(){
+  const t=new Date().toLocaleTimeString('hu-HU',{hour:'2-digit',minute:'2-digit'});
+  let msg = A.live ? `Élő adat: Open-Meteo (CC BY 4.0) · ${t} · modell-becslés` : 'Itt nincs élő adat (szimulált felhőzet) – az index.html böngészőben megnyitva élőben fut.';
+  if(A.pl.id==='own') msg += ` · saját hely alapértéke becslés (közeli városok népessége alapján, legközelebbi: ${A.pl.near})`;
+  statusEl.textContent=msg;
+}
+setInterval(()=>{fetchWx(A); if(compare) fetchWx(B);}, 10*60*1000);
+
+// own location
+const geoBtn=document.getElementById('geoBtn');
+geoBtn.onclick=()=>{
+  if(!navigator.geolocation){statusEl.textContent='Ez a böngésző nem adja meg a helyet.';return;}
+  geoBtn.textContent='Hely keresése…';
+  navigator.geolocation.getCurrentPosition(pos=>{
+    const lat=+pos.coords.latitude.toFixed(2), lon=+pos.coords.longitude.toFixed(2);
+    const e=estimateBase(lat,lon);
+    ownPlace={id:'own',name:'Saját helyem',lat,lon,base:e.base,led:0.3,near:e.near};
+    geoBtn.textContent='Hely frissítése';
+    selectPlace(ownPlace);
+    if(!e.covered) statusEl.textContent='A becslés Magyarországra és a környékre készült; innen messze pontatlan lehet.';
+  }, err=>{ geoBtn.textContent='Saját helyem';
+    statusEl.textContent= err.code===1 ? 'A helyhozzáférés le van tiltva. A böngésző beállításaiban engedélyezheted.' : 'Nem sikerült meghatározni a helyet.'; },
+  {enableHighAccuracy:false,timeout:12000,maximumAge:600000});
+};
+
+// compare toggle
+const cmpBtn=document.getElementById('cmpBtn');
+cmpBtn.onclick=()=>{compare=!compare; cmpBtn.classList.toggle('on',compare);
+  document.getElementById('single').classList.toggle('hidden',compare);
+  document.getElementById('paneA').classList.toggle('hidden',!compare);
+  document.getElementById('paneB').classList.toggle('hidden',!compare);
+  document.getElementById('divider').style.display=compare?'block':'none';
+  if(compare && !B.live) fetchWx(B);
+};
 
 // ---------- GL ----------
 const cv=document.getElementById('c'), gl=cv.getContext('webgl');
 const vs='attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';
-function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw gl.getShaderInfoLog(o);return o;}
+function sh(t,src){const o=gl.createShader(t);gl.shaderSource(o,src);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw gl.getShaderInfoLog(o);return o;}
 const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,document.getElementById('fs').textContent));gl.linkProgram(pr);gl.useProgram(pr);
 const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
 const al=gl.getAttribLocation(pr,'a');gl.enableVertexAttribArray(al);gl.vertexAttribPointer(al,2,gl.FLOAT,false,0,0);
-const U={};['Resolution','Time','SkyMag','LimitMag','Cloud','Artificial','MoonAlt','MoonIllum','MoonWaxing','SunAlt','LedShare','Ghost'].forEach(k=>U[k]=gl.getUniformLocation(pr,k));
-function resize(){const dpr=Math.min(window.devicePixelRatio||1,2);cv.width=innerWidth*dpr;cv.height=innerHeight*dpr;gl.viewport(0,0,cv.width,cv.height);}
+const U={};['Resolution','Origin','Time','SkyMag','LimitMag','Cloud','Artificial','MoonAlt','MoonIllum','MoonWaxing','SunAlt','LedShare','Ghost'].forEach(k=>U[k]=gl.getUniformLocation(pr,k));
+let dpr=1;
+function resize(){dpr=Math.min(window.devicePixelRatio||1,2);cv.width=innerWidth*dpr;cv.height=innerHeight*dpr;}
 addEventListener('resize',resize);resize();
 
 const off=document.getElementById('offset'), cm=document.getElementById('cloudMan');
-let s=null; const t0=performance.now(); let last=t0;
-function frame(now){
-  const dt=Math.min((now-last)/1000,0.1); last=now;
-  const oh=+off.value; document.getElementById('offv').textContent=oh===0?'most':(oh>0?'+':'')+oh+' óra';
-  const man=+cm.value; document.getElementById('cmv').textContent=man<0?'élő':man+'%';
-  const t=Date.now()+oh*3600000;
-  const sa=sunAlt(t,place.lat,place.lon), mo=moon(t,place.lat,place.lon);
-  const W=man<0?wx:{ct:man,cl:man,cm:man*0.6,aod:wx.aod,pm:wx.pm};
-  const r=compute(place.base,W.ct,W.cl,W.cm,W.aod,W.pm,sa,mo.alt,mo.illum);
-  const tgt={sqm:r.sqm,art:r.art,c:r.c,ma:mo.alt,sa,led:place.led};
-  if(!s) s={...tgt}; const k=1-Math.exp(-dt/1.2); for(const key in tgt) s[key]+= (tgt[key]-s[key])*k;
-  const dv=derived(s.sqm,s.c);
-  gl.uniform2f(U.Resolution,cv.width,cv.height); gl.uniform1f(U.Time,(now-t0)/1000);
-  gl.uniform1f(U.SkyMag,s.sqm); gl.uniform1f(U.LimitMag,dv.nelm); gl.uniform1f(U.Cloud,s.c); gl.uniform1f(U.Artificial,s.art);
-  gl.uniform1f(U.MoonAlt,s.ma); gl.uniform1f(U.MoonIllum,mo.illum); gl.uniform1f(U.MoonWaxing,mo.waxing?1:0);
+const t0=performance.now(); let last=t0;
+
+function step(st,dt,oh,man){
+  const pl=st.pl, t=Date.now()+oh*3600000;
+  const sa=sunAlt(t,pl.lat,pl.lon), mo=moon(t,pl.lat,pl.lon);
+  const W=man<0?st.wx:{ct:man,cl:man,cm:man*0.6,aod:st.wx.aod,pm:st.wx.pm};
+  const r=compute(pl.base,W.ct,W.cl,W.cm,W.aod,W.pm,sa,mo.alt,mo.illum);
+  const tgt={sqm:r.sqm,art:r.art,c:r.c,ma:mo.alt,sa,led:pl.led};
+  if(!st.s) st.s={...tgt}; const k=1-Math.exp(-dt/1.2); for(const key in tgt) st.s[key]+=(tgt[key]-st.s[key])*k;
+  st.mo=mo; st.dv=derived(st.s.sqm,st.s.c);
+}
+function draw(st,x,y,w,h,time){
+  // x,y in device pixels from bottom-left
+  gl.viewport(x,y,w,h);
+  gl.uniform2f(U.Resolution,w,h); gl.uniform2f(U.Origin,x,y); gl.uniform1f(U.Time,time);
+  const s=st.s;
+  gl.uniform1f(U.SkyMag,s.sqm); gl.uniform1f(U.LimitMag,st.dv.nelm); gl.uniform1f(U.Cloud,s.c); gl.uniform1f(U.Artificial,s.art);
+  gl.uniform1f(U.MoonAlt,s.ma); gl.uniform1f(U.MoonIllum,st.mo.illum); gl.uniform1f(U.MoonWaxing,st.mo.waxing?1:0);
   gl.uniform1f(U.SunAlt,s.sa); gl.uniform1f(U.LedShare,s.led); gl.uniform1f(U.Ghost,1);
   gl.drawArrays(gl.TRIANGLES,0,3);
-  document.getElementById('loc').textContent=place.name+(sa>-6?' · nappal/szürkület':'');
-  document.getElementById('stars').textContent=dv.stars.toLocaleString('hu-HU');
-  document.getElementById('sqm').textContent=s.sqm.toFixed(2)+' mag';
-  document.getElementById('bortle').textContent=dv.b;
-  document.getElementById('cloud').textContent=Math.round(s.c*100)+'%';
-  document.getElementById('art').textContent=Math.round(s.art*100)+'%';
+}
+function paneHTML(st){
+  const s=st.s, dv=st.dv;
+  return `<div class="loc">${st.pl.name}</div><div class="big">${dv.stars.toLocaleString('hu-HU')}<small>csillag</small></div>
+  <div class="row"><div>Égbolt<b>${s.sqm.toFixed(1)}</b></div><div>Bortle<b>${dv.b}</b></div><div>Felhő<b>${Math.round(s.c*100)}%</b></div></div>`;
+}
+function place(el,l,t,w,h){Object.assign(el.style,{left:l+'px',top:t+'px',width:w+'px',height:h+'px'});}
+
+function frame(now){
+  const dt=Math.min((now-last)/1000,0.1); last=now; const time=(now-t0)/1000;
+  const oh=+off.value; document.getElementById('offv').textContent=oh===0?'most':(oh>0?'+':'')+oh+' óra';
+  const man=+cm.value; document.getElementById('cmv').textContent=man<0?'élő':man+'%';
+  step(A,dt,oh,man); if(compare) step(B,dt,oh,man);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  if(!compare){
+    draw(A,0,0,cv.width,cv.height,time);
+    const s=A.s, dv=A.dv;
+    document.getElementById('loc').textContent=A.pl.name+(s.sa>-6?' · nappal/szürkület':'');
+    document.getElementById('stars').textContent=dv.stars.toLocaleString('hu-HU');
+    document.getElementById('sqm').textContent=s.sqm.toFixed(2)+' mag';
+    document.getElementById('bortle').textContent=dv.b;
+    document.getElementById('cloud').textContent=Math.round(s.c*100)+'%';
+    document.getElementById('art').textContent=Math.round(s.art*100)+'%';
+  } else {
+    const W=cv.width,H=cv.height, portrait=innerHeight>innerWidth, div=document.getElementById('divider');
+    const pA=document.getElementById('paneA'), pB=document.getElementById('paneB');
+    if(portrait){
+      const h2=Math.floor(H/2);
+      draw(A,0,H-h2,W,h2,time); draw(B,0,0,W,H-h2,time);
+      place(pA,0,0,innerWidth,innerHeight/2); place(pB,0,innerHeight/2,innerWidth,innerHeight/2);
+      Object.assign(div.style,{left:'0',top:innerHeight/2+'px',width:'100%',height:'1px'});
+    } else {
+      const w2=Math.floor(W/2);
+      draw(A,0,0,w2,H,time); draw(B,w2,0,W-w2,H,time);
+      place(pA,0,0,innerWidth/2,innerHeight); place(pB,innerWidth/2,0,innerWidth/2,innerHeight);
+      Object.assign(div.style,{left:innerWidth/2+'px',top:'0',width:'1px',height:'100%'});
+    }
+    if(!frame.n||frame.n++%10===0){pA.innerHTML=paneHTML(A); pB.innerHTML=paneHTML(B); frame.n=frame.n||1;}
+  }
   requestAnimationFrame(frame);
 }
+renderChips(); fetchWx(A);
 requestAnimationFrame(frame);
 </script>
 </body>
